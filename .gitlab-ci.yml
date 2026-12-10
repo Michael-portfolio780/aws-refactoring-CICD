@@ -1,0 +1,131 @@
+stages:
+  - verify
+  - security
+  - build
+  - copy-to-s3
+  - deploy
+
+variables:
+  GIT_DEPTH: "0"
+  S3_BUCKET: "my-aws-bucket-demo-122"
+
+verify_repository:
+  stage: verify
+  script:
+    - test -f drupal11/composer.json
+    - test -f drupal11/composer.lock
+    - echo "Drupal repository verified."
+
+gitleaks_scan:
+  stage: security
+  script:
+    - gitleaks git . --redact --no-banner --report-format json --report-path gitleaks-report.json
+  artifacts:
+    when: always
+    paths:
+      - gitleaks-report.json
+
+semgrep_scan:
+  stage: security
+  script:
+    - mkdir -p reports
+    - |
+      if find drupal11/web/modules drupal11/web/themes \
+        -type f \
+        \( -name "*.php" -o -name "*.module" -o -name "*.install" \
+        -o -name "*.inc" -o -name "*.profile" -o -name "*.theme" \) \
+        -print -quit | grep -q .; then
+        semgrep scan \
+          --config auto \
+          --json \
+          --output reports/semgrep-report.json \
+          drupal11/web/modules drupal11/web/themes
+      else
+        echo "No custom Drupal PHP modules or themes found."
+        printf '{"results":[],"errors":[]}\n' > reports/semgrep-report.json
+      fi
+  artifacts:
+    when: always
+    paths:
+      - reports/semgrep-report.json
+
+build_drupal_artifact:
+  stage: build
+  script:
+    - cd drupal11
+    - composer validate --no-check-publish
+    - composer check-platform-reqs --lock
+    - composer audit --locked --no-interaction
+    - composer install --no-interaction --prefer-dist --optimize-autoloader
+    - test -f vendor/autoload.php
+    - test -d web/core
+    - cd ..
+    - mkdir -p artifacts
+    - |
+      php <<'PHP'
+      <?php
+      $source = realpath('drupal11');
+      if ($source === false || !class_exists(ZipArchive::class)) {
+          fwrite(STDERR, "Drupal source or PHP ZipArchive extension is unavailable.\n");
+          exit(1);
+      }
+
+      $destination = 'artifacts/drupal-' . getenv('CI_PIPELINE_IID') . '.zip';
+      $zip = new ZipArchive();
+      if ($zip->open($destination, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+          fwrite(STDERR, "Could not create deployment ZIP.\n");
+          exit(1);
+      }
+
+      $files = new RecursiveIteratorIterator(
+          new RecursiveDirectoryIterator($source, FilesystemIterator::SKIP_DOTS)
+      );
+      foreach ($files as $file) {
+          $relativePath = substr($file->getPathname(), strlen($source) + 1);
+          if (
+              str_starts_with($relativePath, '.git/') ||
+              $relativePath === '.gitignore' ||
+              str_starts_with($relativePath, 'sites/default/files/')
+          ) {
+              continue;
+          }
+          if ($file->isFile() && !$zip->addFile($file->getPathname(), $relativePath)) {
+              fwrite(STDERR, "Could not add {$relativePath} to deployment ZIP.\n");
+              exit(1);
+          }
+      }
+
+      if (!$zip->close()) {
+          fwrite(STDERR, "Could not finish deployment ZIP.\n");
+          exit(1);
+      }
+      PHP
+    - test -s "artifacts/drupal-${CI_PIPELINE_IID}.zip"
+  artifacts:
+    paths:
+      - artifacts/*.zip
+    expire_in: 1 week
+
+copy_to_s3:
+  stage: copy-to-s3
+  dependencies:
+    - build_drupal_artifact
+  script:
+    - ': "${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in GitLab CI/CD variables}"'
+    - ARTIFACT="drupal-${CI_PIPELINE_IID}.zip"
+    - aws s3 cp "artifacts/${ARTIFACT}" "s3://${S3_BUCKET}/artifacts/${ARTIFACT}"
+    - aws s3 cp "artifacts/${ARTIFACT}" "s3://${S3_BUCKET}/artifacts/drupal-latest.zip"
+
+deploy_elastic_beanstalk:
+  stage: deploy
+  dependencies:
+    - build_drupal_artifact
+  script:
+    - ': "${AWS_DEFAULT_REGION:?Set AWS_DEFAULT_REGION in GitLab CI/CD variables}"'
+    - ': "${EB_APPLICATION_NAME:?Set EB_APPLICATION_NAME in GitLab CI/CD variables}"'
+    - ': "${EB_ENVIRONMENT_NAME:?Set EB_ENVIRONMENT_NAME in GitLab CI/CD variables}"'
+    - ARTIFACT="drupal-${CI_PIPELINE_IID}.zip"
+    - VERSION_LABEL="drupal-${CI_PIPELINE_IID}"
+    - aws elasticbeanstalk create-application-version --application-name "${EB_APPLICATION_NAME}" --version-label "${VERSION_LABEL}" --source-bundle "S3Bucket=${S3_BUCKET},S3Key=artifacts/${ARTIFACT}" --process
+    - aws elasticbeanstalk update-environment --environment-name "${EB_ENVIRONMENT_NAME}" --version-label "${VERSION_LABEL}"
+    - aws elasticbeanstalk wait environment-updated --environment-names "${EB_ENVIRONMENT_NAME}"
